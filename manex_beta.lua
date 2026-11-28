@@ -19,7 +19,8 @@ local CFG = {
 }
 
 local S = {
-    pnb = false, hits = 3, delay = 0.12, human = true, leave = true,
+    pnb = false, hits = 3, delay = 0.18, human = true, leave = true,
+    fixed = false, sweep = false, sweepR = 2, busy = false,
     offsets = { Vector2.new(1, 0) }, userOff = false,
     item = "default", profiles = {}, place = nil, brk = nil, curItem = nil,
     phase = nil, base = {}, cands = {},
@@ -189,6 +190,7 @@ local function build(tpl, off)
     local root = hrp(); if not root then return end
     local p = root.Position
     local out = table.clone(tpl.args)
+    if S.fixed then return out end          -- replay persis (tile yg dulu kamu learn)
     local c = tpl.coord
     if c then
         local gx, gy = rnd(p.X / c.T), rnd(p.Y / c.T)
@@ -213,6 +215,7 @@ end
 
 local function send(tpl, off)
     if not tpl then return end
+    while S.busy do task.wait(0.03) end
     local a = build(tpl, off); if not a then return end
     local ok, err = pcall(function()
         if tpl.method == "FireServer" then tpl.remote:FireServer(unpack(a))
@@ -223,6 +226,106 @@ local function send(tpl, off)
 end
 
 installHook()
+
+--// ================= simpan / muat template (tidak perlu learn ulang tiap execute) =================
+local HttpService = game:GetService("HttpService")
+local FILE = "manex_beta.json"
+
+local function resolvePath(path)
+    local cur = game
+    for seg in tostring(path):gmatch("[^%.]+") do
+        if cur == game then
+            local ok, svc = pcall(game.GetService, game, seg)
+            cur = ok and svc or game:FindFirstChild(seg)
+        else
+            cur = cur and cur:FindFirstChild(seg)
+        end
+        if not cur then return nil end
+    end
+    return cur
+end
+
+local function ser(v)
+    local t = typeof(v)
+    if t == "Vector2" then return { _t = "v2", x = v.X, y = v.Y }
+    elseif t == "Vector3" then return { _t = "v3", x = v.X, y = v.Y, z = v.Z }
+    elseif t == "Instance" then return { _t = "inst", p = v:GetFullName() }
+    elseif t == "table" then
+        local e = {}
+        for k, x in pairs(v) do e[#e + 1] = { k = ser(k), v = ser(x) } end
+        return { _t = "tbl", e = e }
+    elseif t == "nil" then return { _t = "nil" }
+    elseif t == "string" or t == "number" or t == "boolean" then return v end
+    return { _t = "str", s = tostring(v) }
+end
+local function deser(v)
+    if type(v) ~= "table" then return v end
+    local t = v._t
+    if t == "v2" then return Vector2.new(v.x, v.y)
+    elseif t == "v3" then return Vector3.new(v.x, v.y, v.z)
+    elseif t == "inst" then return resolvePath(v.p)
+    elseif t == "tbl" then
+        local o = {}
+        for _, e in ipairs(v.e) do o[deser(e.k)] = deser(e.v) end
+        return o
+    elseif t == "nil" then return nil
+    elseif t == "str" then return v.s end
+    return v
+end
+
+local function stTpl(tpl)
+    if not tpl or not tpl.remote then return nil end
+    local a = {}
+    for i = 1, table.maxn(tpl.args) do a[i] = ser(tpl.args[i]) end
+    return { path = tpl.remote:GetFullName(), name = tpl.remote.Name, method = tpl.method, args = a,
+             ppos = tpl.ppos and ser(tpl.ppos), coord = tpl.coord }
+end
+local function ldTpl(d)
+    if not d then return nil end
+    local r = resolvePath(d.path)
+    if not r then
+        for _, x in ipairs(game:GetDescendants()) do
+            if x.Name == d.name and (x:IsA("RemoteEvent") or x:IsA("RemoteFunction") or x:IsA("UnreliableRemoteEvent")) then r = x break end
+        end
+    end
+    if not r then return nil end
+    local args = {}
+    for i, v in ipairs(d.args) do args[i] = deser(v) end
+    return { remote = r, method = d.method, args = args, ppos = d.ppos and deser(d.ppos), coord = d.coord }
+end
+
+local function saveState()
+    if not writefile then return end
+    pcall(function()
+        local prof, offs = {}, {}
+        for k, tpl in pairs(S.profiles) do prof[k] = stTpl(tpl) end
+        for _, o in ipairs(S.offsets) do offs[#offs + 1] = { o.X, o.Y } end
+        writefile(FILE, HttpService:JSONEncode({
+            place = stTpl(S.place), brk = stTpl(S.brk), profiles = prof, offsets = offs, userOff = S.userOff,
+            hits = S.hits, delay = S.delay, fixed = S.fixed, range = S.range, method = S.method, sweepR = S.sweepR,
+        }))
+    end)
+end
+
+local function loadState()
+    if not (isfile and readfile and isfile(FILE)) then return nil end
+    local ok, d = pcall(function() return HttpService:JSONDecode(readfile(FILE)) end)
+    if not ok or type(d) ~= "table" then return nil end
+    pcall(function()
+        S.place, S.brk = ldTpl(d.place), ldTpl(d.brk)
+        for k, v in pairs(d.profiles or {}) do local t = ldTpl(v); if t then S.profiles[k] = t end end
+        if d.offsets and #d.offsets > 0 then
+            S.offsets = {}
+            for _, o in ipairs(d.offsets) do S.offsets[#S.offsets + 1] = Vector2.new(o[1], o[2]) end
+        end
+        S.userOff = d.userOff or false
+        S.hits = d.hits or S.hits; S.delay = d.delay or S.delay; S.fixed = d.fixed or false
+        S.range = d.range or S.range; S.method = d.method or S.method; S.sweepR = d.sweepR or S.sweepR
+    end)
+    if S.place or S.brk then
+        return ("Template dimuat otomatis  |  PLACE: %s  BREAK: %s"):format(S.place and S.place.remote.Name or "-", S.brk and S.brk.remote.Name or "-")
+    end
+end
 
 --// ================= PnB loop =================
 local function jwait(d)
@@ -359,10 +462,12 @@ local function take(o, pos, root)
         pcall(function() firetouchinterest(root, part, 0); firetouchinterest(root, part, 1) end)
     end
     if m == "Teleport" or m == "Both" or not firetouchinterest then
+        S.busy = true
         local back = root.CFrame
         root.CFrame = CFrame.new(pos.X, pos.Y, back.Position.Z) * back.Rotation
         task.wait(0.1)
         root.CFrame = back
+        S.busy = false
     end
 end
 
@@ -392,6 +497,29 @@ task.spawn(function()
                     end
                 end
             end
+        end
+    end
+end)
+
+-- sweep collect: gerak singkat ke tile sekitar (server ambil drop dari posisi), tanpa filter jenis
+task.spawn(function()
+    while true do
+        task.wait(S.human and (2.2 + math.random() * 1.6) or 2.2)
+        local root = hrp()
+        if S.sweep and root then
+            S.busy = true
+            local back = root.CFrame
+            local Tt = (S.place and S.place.coord and S.place.coord.T) or CFG.TILE
+            local pts = {}
+            for _, o in ipairs(S.offsets) do pts[#pts + 1] = Vector3.new(o.X * Tt, o.Y * Tt, 0) end
+            for d = -S.sweepR, S.sweepR do if d ~= 0 then pts[#pts + 1] = Vector3.new(d * Tt, 0, 0) end end
+            for _, v in ipairs(pts) do
+                if not S.sweep then break end
+                root.CFrame = back + v
+                task.wait(0.12)
+            end
+            root.CFrame = back
+            S.busy = false
         end
     end
 end)
@@ -669,6 +797,8 @@ local function scanBackpack()
     return n, tabs ~= nil
 end
 
+local loadedMsg = loadState()
+
 --// ================= UI: MANEX BETA =================
 local parentGui = (gethui and gethui()) or game:GetService("CoreGui")
 pcall(function() parentGui:FindFirstChild("MANEX_BETA"):Destroy() end)
@@ -917,6 +1047,8 @@ local pDev  = newPage("Dev", 5)
 
 local status = Label(pPnb, ("Hook: namecall %s | direct %s"):format(Hook.nc and "OK" or "GAGAL", Hook.direct and "OK" or "GAGAL"), 44)
 
+if loadedMsg then status.Text = loadedMsg end
+
 local function pick(cands)
     for _, r in ipairs(cands) do
         for _, v in ipairs(r.args) do
@@ -962,6 +1094,7 @@ local function learn(kind, btn, base)
         say(kind .. " tersimpan ✓ " .. r.remote.Name, 4)
         status.Text = ("%s: %s\nargs: %s\n%s"):format(kind, r.remote.Name, descArgs(r.args), describeCoord(r.coord))
         status.Size = UDim2.new(1, 0, 0, 60)
+        saveState()
     end)
 end
 
@@ -982,13 +1115,28 @@ task.spawn(function()
         pnbLbl.Text = ("PnB: %s | aksi: %d%s"):format(S.pnb and "JALAN" or "idle", S.sent, S.err and ("  err: " .. S.err) or "")
     end
 end)
-Stepper(pPnb, "Hit per block", S.hits, 1, 15, 1, "%d", function(v) S.hits = v end)
-Stepper(pPnb, "Delay (detik)", S.delay, 0.04, 1.5, 0.02, "%.2f", function(v) S.delay = v end)
-offBox = InputRow(pPnb, "Target X,Y", "1,0", function(t)
+Toggle(pPnb, "Tile tetap (replay persis hasil learn)", function(v) S.fixed = v; saveState() end, S.fixed)
+Button(pPnb, "Test PLACE 1x", function()
+    if not S.place then say("Learn PLACE dulu", 2) return end
+    send(S.place, S.offsets[1]); say("PLACE terkirim → " .. S.place.remote.Name, 2)
+end, T.card2)
+Button(pPnb, "Test BREAK 1x", function()
+    if not S.brk then say("Learn BREAK dulu", 2) return end
+    send(S.brk, S.offsets[1]); say("BREAK terkirim → " .. S.brk.remote.Name, 2)
+end, T.card2)
+Stepper(pPnb, "Hit per block", S.hits, 1, 15, 1, "%d", function(v) S.hits = v; saveState() end)
+Stepper(pPnb, "Delay (detik)", S.delay, 0.08, 1.5, 0.02, "%.2f", function(v) S.delay = v; saveState() end)
+local function offString()
+    local o = {}
+    for i, v in ipairs(S.offsets) do o[i] = ("%d,%d"):format(v.X, v.Y) end
+    return table.concat(o, " ")
+end
+offBox = InputRow(pPnb, "Target X,Y", offString(), function(t)
     S.userOff = true
     local list = {}
     for x, y in t:gmatch("(-?%d+)%s*,%s*(-?%d+)") do list[#list + 1] = Vector2.new(tonumber(x), tonumber(y)) end
     if #list > 0 then S.offsets = list end
+    saveState()
 end)
 Label(pPnb, "Multi target: 1,0 2,0 -1,0", 22)
 
@@ -1087,6 +1235,8 @@ end
 Section(pTake, "Auto take")
 Toggle(pTake, "Take Gems", function(v) S.take.Gems = v end)
 Toggle(pTake, "Take Seeds", function(v) S.take.Seeds = v end)
+Toggle(pTake, "Sweep collect (ambil semua drop sekitar)", function(v) S.sweep = v end)
+Stepper(pTake, "Radius sweep (tile)", S.sweepR, 1, 4, 1, "%d", function(v) S.sweepR = v; saveState() end)
 Section(pTake, "Seed yang diambil (kosong = semua)")
 seedBox = ChipBox(pTake)
 Toggle(pTake, "Take Blocks", function(v) S.take.Blocks = v end)
@@ -1184,6 +1334,48 @@ copyBtn(pDev, "Copy spy log", function()
     return table.concat(o, "\n")
 end)
 Button(pDev, "Clear spy log", function() table.clear(Spy) end, T.card2)
+
+copyBtn(pDev, "Copy DIAGNOSA (kirim ke Lunyx)", function()
+    local o = {}
+    local function add(x) o[#o + 1] = x end
+    local env = getfenv()
+    add("== executor ==")
+    for _, n in ipairs({ "hookmetamethod", "hookfunction", "firetouchinterest", "fireclickdetector", "fireproximityprompt",
+        "firesignal", "setclipboard", "writefile", "readfile", "isfile", "getconnections", "checkcaller", "newcclosure", "gethui" }) do
+        add(("%s=%s"):format(n, tostring(env[n] ~= nil)))
+    end
+    add(("hook namecall=%s direct=%s"):format(tostring(Hook.nc), tostring(Hook.direct)))
+    local root = hrp()
+    add("== player ==")
+    add("hrp=" .. (root and tostring(root.Position) or "nil"))
+    local cam = workspace.CurrentCamera
+    add("camera=" .. (cam and (tostring(cam.CameraType) .. " " .. tostring(cam.CFrame.Position) .. " fov=" .. cam.FieldOfView) or "nil"))
+    add("== template ==")
+    for _, k in ipairs({ "place", "brk" }) do
+        local t = S[k]
+        add(k .. ": " .. (t and (t.remote:GetFullName() .. " " .. t.method .. " args=" .. descArgs(t.args) .. " | " .. describeCoord(t.coord)
+            .. " ppos=" .. tostring(t.ppos)) or "nil"))
+        end
+        add(("mode fixed=%s offsets=%s hits=%s delay=%s"):format(tostring(S.fixed), (function()
+        local x = {} for i, v in ipairs(S.offsets) do x[i] = v.X .. "," .. v.Y end return table.concat(x, " ") end)(), S.hits, S.delay))
+    add("== workspace children ==")
+    local n = 0
+    for _, c in ipairs(workspace:GetChildren()) do
+        n += 1; if n > 40 then break end
+        add(("%s <%s> desc=%d"):format(c.Name, c.ClassName, #c:GetDescendants()))
+    end
+    add("== playergui ==")
+    for _, c in ipairs(PG:GetChildren()) do
+        add(("%s <%s> enabled=%s desc=%d"):format(c.Name, c.ClassName, tostring(c:IsA("ScreenGui") and c.Enabled), #c:GetDescendants()))
+    end
+    add("== drops ==")
+    local dc = 0
+    for d in pairs(dropSet) do dc += 1; if dc <= 6 then add(d:GetFullName() .. " <" .. d.ClassName .. ">") end end
+    add("dropSet=" .. dc)
+    add("== spy (terbaru) ==")
+    for i, x in ipairs(sortedSpy()) do if i > 10 then break end add(("%s x%d %s"):format(x.k, x.e.n, x.e.last)) end
+    return table.concat(o, "\n")
+end)
 
 copyBtn(pDev, "Copy drop dump", function()
     local lines, root = {}, hrp()
